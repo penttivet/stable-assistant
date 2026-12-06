@@ -147,10 +147,22 @@ class MemoryStore:
             return set(self.d.get(k, set()))
 
 
+def clean_redis_url(url):
+    """Accept a pasted redis-cli command or a redis:// URL; Upstash needs TLS (rediss://)."""
+    m = re.search(r"rediss?://\S+", url or "")
+    if not m:
+        return ""
+    u = m.group(0).strip().strip('"').strip("'")
+    if u.startswith("redis://") and "upstash.io" in u:
+        u = "rediss://" + u[len("redis://"):]
+    return u
+
+
 def make_store():
-    if REDIS_URL and redis:
+    url = clean_redis_url(REDIS_URL)
+    if url and redis:
         try:
-            r = redis.from_url(REDIS_URL, decode_responses=True)
+            r = redis.from_url(url, decode_responses=True)
             r.ping()
             log.info("Using Redis")
             return r
