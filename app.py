@@ -71,6 +71,8 @@ ELEVENLABS_API_KEY = env("ELEVENLABS_API_KEY")       # voice messages (preferred
 STT_MODEL = env("STT_MODEL", "scribe_v1")
 OPENAI_API_KEY = env("OPENAI_API_KEY")               # voice messages (fallback: Whisper)
 MAX_PHOTOS = int(env("MAX_PHOTOS", "4") or 4)         # photos sent per topic
+SUMMARY_TIME_DEFAULT = env("SUMMARY_TIME", "20:00")    # daily summary to manager (UAE time)
+SUMMARY_DEFAULT_ON = env("DAILY_SUMMARY", "true").lower() == "true"
 PUBLIC_URL = (env("PUBLIC_URL") or (("https://" + env("RAILWAY_PUBLIC_DOMAIN")) if env("RAILWAY_PUBLIC_DOMAIN") else "")).rstrip("/")
 DRAFT_MODE_DEFAULT = env("DRAFT_MODE", "true").lower() == "true"
 PAUSE_HOURS = int(env("PAUSE_HOURS", "12"))
@@ -508,6 +510,91 @@ def get_draft(n):
     raw = db.get(f"draft:{n}")
     return json.loads(raw) if raw else None
 
+# ---------------------------------------------------------------- daily summary
+
+def summary_enabled():
+    v = db.get("setting:summary_on")
+    return SUMMARY_DEFAULT_ON if v is None else v == "1"
+
+
+def summary_time():
+    v = db.get("setting:summary_time") or SUMMARY_TIME_DEFAULT
+    return v if re.fullmatch(r"[0-2]\d:[0-5]\d", v) else "20:00"
+
+
+def day_entries(day):
+    out = []
+    for raw in db.lrange("log", 0, 299):
+        try:
+            e = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if e.get("ts", "").startswith(day):
+            out.append(e)
+    return list(reversed(out))
+
+
+def build_summary(day=None):
+    day = day or today()
+    s = get_stats(day)
+    entries = day_entries(day)
+    head = (f"📊 *Daily summary {datetime.now(TZ).strftime('%a %d %b')}*\n"
+            f"{s['messages']} messages · {s['auto']} answered automatically · {s['handoff']} for you"
+            + (f" · {s['errors']} errors" if s["errors"] else ""))
+    if not entries:
+        return head + "\n\nNo customer messages today."
+    open_items = [e for e in entries if e.get("cat") in ("booking", "needs_manager", "complaint", "forwarded", "error")]
+    lines = []
+    for e in entries:
+        lines.append(f"- [{e.get('cat', '')}] {e.get('name') or 'Customer'} (+{e.get('wa', '')}): "
+                     f"{(e.get('q') or '')[:220]} || bot: {(e.get('reply') or '')[:160]}")
+    try:
+        if not claude:
+            raise RuntimeError("no Claude")
+        prompt = (
+            "Write a short WhatsApp daily report for the manager of a horse riding ranch, in English. "
+            "Plain text, *bold* allowed, no headings with #, max 15 lines. Three parts:\n"
+            "1. *Most asked*: the main topics customers asked about today (with counts if useful).\n"
+            "2. *Needs you*: every open request that needs the manager (bookings handled by the manager, birthdays, courses, "
+            "photoshoots, complaints, unanswered questions): name, +number and what they want, one line each. "
+            "Write 'Nothing open' if none.\n"
+            "3. *Add to knowledge base*: questions the bot could not answer well, as short suggestions. Skip if none.\n\n"
+            "Today's conversations ([category] customer: question || bot reply):\n" + "\n".join(lines[:150])
+        )
+        resp = claude.messages.create(model=CLAUDE_MODEL, max_tokens=900, messages=[{"role": "user", "content": prompt}])
+        body = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text").strip()
+        return head + "\n\n" + body
+    except Exception as e:
+        log.error("Summary via Claude failed: %s", e)
+        if not open_items:
+            return head + "\n\nNothing open."
+        items = "\n".join(f"• {e.get('name') or 'Customer'} (+{e.get('wa', '')}): {(e.get('q') or '')[:120]}" for e in open_items[:20])
+        return head + "\n\n*Needs you:*\n" + items
+
+
+def send_daily_summary(force=False):
+    if not (MANAGER_WHATSAPP or MANAGER_EMAIL):
+        return False
+    if not force and not db.set(f"summary:sent:{today()}", "1", ex=60 * 60 * 48, nx=True):
+        return False
+    notify_manager(build_summary(), subject="Daily summary - Stable Assistant")
+    return True
+
+
+def scheduler_loop():
+    while True:
+        try:
+            if summary_enabled() and datetime.now(TZ).strftime("%H:%M") >= summary_time():
+                if send_daily_summary():
+                    log.info("Daily summary sent")
+        except Exception:
+            log.exception("Scheduler error")
+        time.sleep(60)
+
+
+if env("DISABLE_SCHEDULER").lower() != "true":
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+
 # ---------------------------------------------------------------- manager commands
 
 HELP = """*Stable Assistant commands*
@@ -519,7 +606,8 @@ resume 9715XXXXXXXX - bot answers that customer again
 paused - list paused customers
 draft on / draft off - approve every reply first, or send automatically
 bot on / bot off - switch the whole assistant on or off
-stats - today's numbers"""
+stats - today's numbers
+summary - today's summary now"""
 
 
 def manager_command(text):
@@ -584,6 +672,9 @@ def manager_command(text):
     if low in ("bot on", "bot off"):
         db.set("setting:bot_enabled", "1" if low.endswith("on") else "0")
         return send_text(MANAGER_WHATSAPP, "Assistant ON." if low.endswith("on") else "Assistant OFF: all messages are forwarded to you.")
+
+    if low == "summary":
+        return send_text(MANAGER_WHATSAPP, build_summary())
 
     if low == "stats":
         s = get_stats()
@@ -838,6 +929,8 @@ td,th{{text-align:left;padding:8px 6px;border-top:1px solid #eee;vertical-align:
 <section class="card"><h2>Settings</h2><form method="post" action="/admin/settings">
 <label><input type="checkbox" name="draft_mode" {draft_checked}> Draft mode: manager approves every reply before it is sent</label><br>
 <label><input type="checkbox" name="bot_enabled" {bot_checked}> Assistant on (off: every message is forwarded to the manager)</label><br>
+<label><input type="checkbox" name="summary_on" {summary_checked}> Daily summary to the manager on WhatsApp at
+<input type="time" name="summary_time" value="{summary_time}" style="font-size:16px;padding:4px 6px"> (UAE time)</label><br>
 <button>Save settings</button></form>
 <p>Paused customers: {paused}</p></section>
 <section class="card"><h2>Knowledge base</h2>
@@ -898,6 +991,8 @@ def admin():
         stable=html.escape(STABLE_NAME),
         flash=f'<div class="msg">Saved: {html.escape(flash)}</div>' if flash else "",
         draft_checked="checked" if draft_mode() else "",
+        summary_checked="checked" if summary_enabled() else "",
+        summary_time=summary_time(),
         bot_checked="checked" if bot_enabled() else "",
         paused=html.escape(", ".join(paused_list()) or "nobody"),
         kb=html.escape(load_kb()),
@@ -989,6 +1084,12 @@ def admin_settings():
         return need_auth()
     db.set("setting:draft_mode", "1" if request.form.get("draft_mode") else "0")
     db.set("setting:bot_enabled", "1" if request.form.get("bot_enabled") else "0")
+    db.set("setting:summary_on", "1" if request.form.get("summary_on") else "0")
+    t = (request.form.get("summary_time") or "").strip()
+    if re.fullmatch(r"[0-2]\d:[0-5]\d", t):
+        if t != summary_time():
+            db.delete(f"summary:sent:{today()}")  # new time today -> allow sending again
+        db.set("setting:summary_time", t)
     return Response(status=303, headers={"Location": "/admin?saved=settings"})
 
 
