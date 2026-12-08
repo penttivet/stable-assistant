@@ -15,6 +15,9 @@ import hmac
 import time
 import html
 import hashlib
+import base64
+import io
+import uuid
 import logging
 import threading
 from datetime import datetime
@@ -28,6 +31,16 @@ try:
     import redis
 except ImportError:
     redis = None
+
+try:
+    from PIL import Image, ImageOps
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()  # iPhone HEIC photos
+    except Exception:
+        pass
+except ImportError:
+    Image = None
 
 # ---------------------------------------------------------------- config
 
@@ -57,6 +70,8 @@ ADMIN_PASSWORD = env("ADMIN_PASSWORD")
 ELEVENLABS_API_KEY = env("ELEVENLABS_API_KEY")       # voice messages (preferred)
 STT_MODEL = env("STT_MODEL", "scribe_v1")
 OPENAI_API_KEY = env("OPENAI_API_KEY")               # voice messages (fallback: Whisper)
+MAX_PHOTOS = int(env("MAX_PHOTOS", "4") or 4)         # photos sent per topic
+PUBLIC_URL = (env("PUBLIC_URL") or (("https://" + env("RAILWAY_PUBLIC_DOMAIN")) if env("RAILWAY_PUBLIC_DOMAIN") else "")).rstrip("/")
 DRAFT_MODE_DEFAULT = env("DRAFT_MODE", "true").lower() == "true"
 PAUSE_HOURS = int(env("PAUSE_HOURS", "12"))
 TZ = ZoneInfo(env("TZ_NAME", "Asia/Dubai"))
@@ -282,10 +297,36 @@ def load_photos():
 
 
 def send_photos(to, topic):
-    urls = load_photos().get((topic or "").strip().lower(), [])[:4]
+    urls = load_photos().get((topic or "").strip().lower(), [])[:MAX_PHOTOS]
     for u in urls:
         send_image(to, u)
     return len(urls)
+
+
+def compress_image(raw):
+    """Any phone photo -> JPEG small enough for Redis and WhatsApp (< ~700 KB)."""
+    img = Image.open(io.BytesIO(raw))
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((1600, 1600))
+    for q in (82, 72, 62, 50):
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=q, optimize=True)
+        if buf.tell() < 700_000:
+            break
+    return buf.getvalue()
+
+
+def store_image(raw):
+    data = compress_image(raw)
+    pid = uuid.uuid4().hex[:16]
+    db.set(f"img:{pid}", base64.b64encode(data).decode())
+    return pid
+
+
+def public_base():
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    return request.host_url.rstrip("/").replace("http://", "https://")
 
 
 def send_email(subject, text):
@@ -803,10 +844,34 @@ td,th{{text-align:left;padding:8px 6px;border-top:1px solid #eee;vertical-align:
 <p>Everything the assistant knows. Write it the way you would answer a customer. Changes apply to the next message.</p>
 <form method="post" action="/admin/kb"><textarea name="kb">{kb}</textarea><button>Save knowledge base</button></form></section>
 <section class="card"><h2>Photos</h2>
-<p>One photo per line: <b>topic: image link</b>. The bot sends up to 4 photos of a topic when they help (for example when someone asks about the chalets). Links must start with https:// and open the picture directly (.jpg/.png). Topics found: {photo_topics}</p>
-<form method="post" action="/admin/photos"><textarea name="photos" style="min-height:180px" placeholder="{photo_example}">{photos}</textarea><button>Save photos</button></form></section>
+<p>The bot sends up to {max_photos} photos of a topic when they help (for example when someone asks about the chalets). Use short topic words like <b>chalets</b>, <b>ponies</b>, <b>birthday</b>, <b>arena</b>.</p>
+<form method="post" action="/admin/upload" enctype="multipart/form-data" style="display:grid;gap:10px;background:#f4efe4;padding:14px;border-radius:12px;margin-bottom:14px">
+<b>Upload from phone or computer</b>
+<input name="topic" list="topics" placeholder="Topic, e.g. chalets" required style="font-size:16px;padding:12px;border:1px solid #ddd;border-radius:10px">
+<datalist id="topics">{topic_options}</datalist>
+<input type="file" name="files" accept="image/*" multiple required style="font-size:16px">
+<button>Upload photos</button></form>
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px;margin-bottom:14px">{gallery}</div>
+<details><summary>Advanced: edit photo links as text</summary>
+<p>One photo per line: <b>topic: image link</b>. Links must start with https:// and open the picture directly. Topics: {photo_topics}</p>
+<form method="post" action="/admin/photos"><textarea name="photos" style="min-height:180px" placeholder="{photo_example}">{photos}</textarea><button>Save photo links</button></form></details></section>
 <section class="card"><h2>Recent messages</h2><table><thead><tr><th>Time</th><th>Customer</th><th>Question</th><th>Reply</th></tr></thead><tbody>{rows}</tbody></table></section>
 </main></body></html>"""
+
+
+def photo_gallery():
+    cards = []
+    for topic, urls in sorted(load_photos().items()):
+        for i, u in enumerate(urls):
+            extra = "" if i < MAX_PHOTOS else " (not sent)"
+            cards.append(
+                f'<div style="border:1px solid #e2d9c6;border-radius:10px;overflow:hidden;background:#fff">'
+                f'<img src="{html.escape(u)}" alt="" style="width:100%;height:110px;object-fit:cover;display:block">'
+                f'<form method="post" action="/admin/photo-delete" style="padding:6px;display:flex;justify-content:space-between;align-items:center;gap:6px">'
+                f'<small>{html.escape(topic)}{extra}</small><input type="hidden" name="url" value="{html.escape(u)}">'
+                f'<button style="margin:0;padding:6px 10px;font-size:13px;background:#a2391f">Delete</button></form></div>'
+            )
+    return "".join(cards) or "<small>No photos yet.</small>"
 
 
 @app.get("/admin")
@@ -838,6 +903,9 @@ def admin():
         kb=html.escape(load_kb()),
         photos=html.escape(load_photos_text()),
         photo_example=html.escape(PHOTO_EXAMPLE),
+        max_photos=MAX_PHOTOS,
+        topic_options="".join(f'<option value="{html.escape(t)}">' for t in sorted(load_photos())),
+        gallery=photo_gallery(),
         photo_topics=html.escape(", ".join(f"{t} ({len(u)})" for t, u in sorted(load_photos().items())) or "none yet"),
         rows="".join(rows) or '<tr><td colspan="4">No messages yet.</td></tr>',
         **s,
@@ -861,6 +929,58 @@ def admin_photos():
         return need_auth()
     db.set("photos", request.form.get("photos", "").strip())
     return Response(status=303, headers={"Location": "/admin?saved=photos"})
+
+
+@app.get("/p/<pid>.jpg")
+def public_photo(pid):
+    if not re.fullmatch(r"[0-9a-f]{16}", pid):
+        return "Not found", 404
+    b64 = db.get(f"img:{pid}")
+    if not b64:
+        return "Not found", 404
+    return Response(base64.b64decode(b64), mimetype="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=31536000"})
+
+
+@app.post("/admin/upload")
+def admin_upload():
+    if not authorized():
+        return need_auth()
+    if Image is None:
+        return Response(status=303, headers={"Location": "/admin?saved=ERROR%20-%20Pillow%20missing"})
+    topic = re.sub(r"[^a-z0-9_-]", "", (request.form.get("topic") or "").strip().lower().replace(" ", "-"))
+    if not topic:
+        return Response(status=303, headers={"Location": "/admin?saved=ERROR%20-%20write%20a%20topic%20first"})
+    lines, ok, bad = [], 0, 0
+    for f in request.files.getlist("files"):
+        raw = f.read()
+        if not raw:
+            continue
+        try:
+            pid = store_image(raw)
+            lines.append(f"{topic}: {public_base()}/p/{pid}.jpg")
+            ok += 1
+        except Exception as e:
+            log.error("Photo upload failed: %s", e)
+            bad += 1
+    if lines:
+        current = load_photos_text().strip()
+        db.set("photos", (current + "\n" if current else "") + "\n".join(lines))
+    msg = f"{ok} photo(s) uploaded to {topic}" + (f", {bad} failed" if bad else "")
+    return Response(status=303, headers={"Location": "/admin?saved=" + requests.utils.quote(msg)})
+
+
+@app.post("/admin/photo-delete")
+def admin_photo_delete():
+    if not authorized():
+        return need_auth()
+    url = (request.form.get("url") or "").strip()
+    keep = [l for l in load_photos_text().splitlines() if l.split(":", 1)[-1].strip() != url]
+    db.set("photos", "\n".join(keep))
+    m = re.search(r"/p/([0-9a-f]{16})\.jpg$", url)
+    if m:
+        db.delete(f"img:{m.group(1)}")
+    return Response(status=303, headers={"Location": "/admin?saved=photo%20deleted"})
 
 
 @app.post("/admin/settings")
