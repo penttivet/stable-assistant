@@ -290,7 +290,9 @@ You answer customer messages using ONLY the STABLE INFO below.
 
 RULES
 - Reply in the customer's language (English, Arabic or any other).
-- KEEP IT SHORT: 2-4 short lines, like a busy person texting. Answer only what was asked; do not list every option or price unless asked. At most one emoji. Do not correct or repeat earlier messages. No markdown headings; *bold* is fine.
+- KEEP IT SHORT: 2-4 short lines, like a busy person texting. Answer only what was asked; do not list every option or price unless asked. At most one emoji. Do not correct or repeat earlier messages.
+- Never add information the customer did not ask about, and never mention things that are not decided or unknown unless the customer asks about them directly.
+- NEVER ask "Would you like to book?" and never ask for a preferred date or time for lessons, desert hacks, pony rides or accommodation. Just add the online booking link from STABLE INFO. No markdown headings; *bold* is fine.
 - Exception: for birthday parties you may send the full programme.
 - Never invent prices, times, availability or policies. If the info is missing, say the manager will reply shortly. Category "needs_manager".
 - Follow the booking instructions in STABLE INFO. If a service can be booked online, give the info and the booking link and do not ask whether they want to book (category "answer"). For services the manager handles, collect the key details and say the manager will confirm shortly (category "booking"). Never confirm a booking yourself.
@@ -350,7 +352,7 @@ def parse_json(text):
 
 
 def get_history(wa_id):
-    raw = db.get(f"hist:{wa_id}")
+    raw = db.get(f"hist2:{wa_id}")
     try:
         return json.loads(raw) if raw else []
     except json.JSONDecodeError:
@@ -361,7 +363,7 @@ def save_history(wa_id, hist):
     hist = hist[-14:]
     while hist and hist[0]["role"] != "user":
         hist = hist[1:]
-    db.set(f"hist:{wa_id}", json.dumps(hist, ensure_ascii=False), ex=60 * 60 * 24 * 7)
+    db.set(f"hist2:{wa_id}", json.dumps(hist, ensure_ascii=False), ex=60 * 60 * 24 * 7)
 
 
 def ask_claude(wa_id, name, text):
