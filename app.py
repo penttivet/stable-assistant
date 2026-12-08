@@ -73,6 +73,8 @@ OPENAI_API_KEY = env("OPENAI_API_KEY")               # voice messages (fallback:
 MAX_PHOTOS = int(env("MAX_PHOTOS", "4") or 4)         # photos sent per topic
 SUMMARY_TIME_DEFAULT = env("SUMMARY_TIME", "20:00")    # daily summary to manager (UAE time)
 SHEETS_WEBHOOK_URL = env("SHEETS_WEBHOOK_URL")         # Google Apps Script web app URL (lead list)
+REVIEW_TEMPLATE = env("REVIEW_TEMPLATE")               # optional approved template for review requests (1 variable: name)
+REVIEW_TEMPLATE_LANG = env("REVIEW_TEMPLATE_LANG", "en")
 SHEETS_SECRET = env("SHEETS_SECRET")                   # same secret as in the Apps Script
 SHEET_LINK = env("SHEET_LINK")                         # optional: link to the sheet for the admin page
 SUMMARY_DEFAULT_ON = env("DAILY_SUMMARY", "true").lower() == "true"
@@ -550,6 +552,83 @@ def save_lead(wa_id, name, text, cat, summary="", topic=""):
         return False
 
 
+# ---------------------------------------------------------------- review requests
+
+REVIEW_TEXT_DEFAULT = ("Hi {name}! Thank you for visiting {stable} 🐴 We hope you enjoyed it. "
+                       "Would you leave us a short Google review? It helps us a lot: {link}\nThank you!")
+
+
+def review_link():
+    return db.get("setting:review_link") or ""
+
+
+def review_text():
+    return db.get("setting:review_text") or REVIEW_TEXT_DEFAULT
+
+
+def known_name(wa_id):
+    for raw in db.lrange("log", 0, 299):
+        try:
+            e = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if e.get("wa") == wa_id and e.get("name"):
+            return e["name"].split()[0]
+    return ""
+
+
+def send_review_request(wa_id, name="", force=False):
+    """Returns 'sent', 'template', 'skipped', 'nolink' or 'failed'."""
+    link = review_link()
+    if not link:
+        return "nolink"
+    if not force and db.exists(f"review:{wa_id}"):
+        return "skipped"
+    name = name or known_name(wa_id) or "there"
+    body = review_text().replace("{name}", name).replace("{stable}", STABLE_NAME).replace("{link}", link)
+    if send_text(wa_id, body):
+        result = "sent"
+    elif REVIEW_TEMPLATE and wa_post({
+        "messaging_product": "whatsapp", "to": wa_id, "type": "template",
+        "template": {"name": REVIEW_TEMPLATE, "language": {"code": REVIEW_TEMPLATE_LANG},
+                     "components": [{"type": "body", "parameters": [{"type": "text", "text": name}]}]},
+    }):
+        result = "template"
+    else:
+        return "failed"
+    db.set(f"review:{wa_id}", "1", ex=60 * 60 * 24 * 90)
+    add_log({"wa": wa_id, "name": name, "q": "(review request)", "reply": body, "cat": "review"})
+    return result
+
+
+def review_command(args, force=False):
+    numbers = []
+    for chunk in re.split(r"[,;\n]+", args):
+        whole = re.sub(r"[\s+\-()]", "", chunk)
+        if whole.isdigit() and 8 <= len(whole) <= 15:
+            numbers.append(whole)
+        else:
+            numbers += [re.sub(r"\D", "", t) for t in chunk.split() if 8 <= len(re.sub(r"\D", "", t)) <= 15]
+    if not numbers:
+        return "Write the customer's number, e.g. review 971501234567 (several numbers are fine)."
+    if not review_link():
+        return "Add the Google review link on the admin page first (Settings → Review link)."
+    res = {"sent": [], "template": [], "skipped": [], "failed": []}
+    for n in numbers:
+        n = re.sub(r"\D", "", n)
+        r = send_review_request(n, force=force)
+        res.setdefault(r, []).append(n)
+    out = []
+    if res["sent"] or res["template"]:
+        out.append(f"⭐ Review request sent to {len(res['sent']) + len(res['template'])}.")
+    if res["skipped"]:
+        out.append("Already asked in the last 90 days (use review! to send anyway): " + ", ".join(res["skipped"]))
+    if res["failed"]:
+        out.append("Could not send (customer has not written in 24 h"
+                   + ("" if REVIEW_TEMPLATE else "; an approved review template is needed") + "): " + ", ".join(res["failed"]))
+    return "\n".join(out)
+
+
 # ---------------------------------------------------------------- daily summary
 
 def summary_enabled():
@@ -647,7 +726,8 @@ paused - list paused customers
 draft on / draft off - approve every reply first, or send automatically
 bot on / bot off - switch the whole assistant on or off
 stats - today's numbers
-summary - today's summary now"""
+summary - today's summary now
+review 9715XXXXXXXX - ask a visitor for a Google review (several numbers OK)"""
 
 
 def manager_command(text):
@@ -712,6 +792,10 @@ def manager_command(text):
     if low in ("bot on", "bot off"):
         db.set("setting:bot_enabled", "1" if low.endswith("on") else "0")
         return send_text(MANAGER_WHATSAPP, "Assistant ON." if low.endswith("on") else "Assistant OFF: all messages are forwarded to you.")
+
+    m = re.match(r"^review(!?)\s+([\s\S]+)$", low)
+    if m:
+        return send_text(MANAGER_WHATSAPP, review_command(m.group(2), force=bool(m.group(1))))
 
     if low == "summary":
         return send_text(MANAGER_WHATSAPP, build_summary())
@@ -977,6 +1061,10 @@ td,th{{text-align:left;padding:8px 6px;border-top:1px solid #eee;vertical-align:
 <label><input type="checkbox" name="bot_enabled" {bot_checked}> Assistant on (off: every message is forwarded to the manager)</label><br>
 <label><input type="checkbox" name="summary_on" {summary_checked}> Daily summary to the manager on WhatsApp at
 <input type="time" name="summary_time" value="{summary_time}" style="font-size:16px;padding:4px 6px"> (UAE time)</label><br>
+<label style="display:block;margin-top:10px">Google review link<br>
+<input name="review_link" value="{review_link}" placeholder="https://g.page/r/.../review" style="width:100%;font-size:16px;padding:10px;border:1px solid #ddd;border-radius:10px;box-sizing:border-box"></label>
+<label style="display:block;margin-top:10px">Review request message ({{name}} and {{link}} are filled in automatically)<br>
+<textarea name="review_text" style="min-height:90px;font-family:inherit">{review_text}</textarea></label>
 <button>Save settings</button></form>
 <p>Paused customers: {paused}</p></section>
 <section class="card"><h2>Knowledge base</h2>
@@ -1040,6 +1128,8 @@ def admin():
         summary_checked="checked" if summary_enabled() else "",
         sheet_button=(f'<a href="{html.escape(SHEET_LINK)}" target="_blank" style="display:block;text-align:center;background:#1e7a46;color:#fff;padding:14px;border-radius:12px;text-decoration:none;font-weight:600">📋 Open lead list (Google Sheet)</a>' if SHEET_LINK.startswith("https://") else ""),
         summary_time=summary_time(),
+        review_link=html.escape(review_link()),
+        review_text=html.escape(review_text()),
         bot_checked="checked" if bot_enabled() else "",
         paused=html.escape(", ".join(paused_list()) or "nobody"),
         kb=html.escape(load_kb()),
@@ -1132,6 +1222,12 @@ def admin_settings():
     db.set("setting:draft_mode", "1" if request.form.get("draft_mode") else "0")
     db.set("setting:bot_enabled", "1" if request.form.get("bot_enabled") else "0")
     db.set("setting:summary_on", "1" if request.form.get("summary_on") else "0")
+    link = (request.form.get("review_link") or "").strip()
+    if not link or link.startswith("https://"):
+        db.set("setting:review_link", link)
+    rt = (request.form.get("review_text") or "").strip()
+    if rt:
+        db.set("setting:review_text", rt)
     t = (request.form.get("summary_time") or "").strip()
     if re.fullmatch(r"[0-2]\d:[0-5]\d", t):
         if t != summary_time():
