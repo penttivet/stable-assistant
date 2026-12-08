@@ -290,7 +290,7 @@ You answer customer messages using ONLY the STABLE INFO below.
 
 RULES
 - Reply in the customer's language (English, Arabic or any other).
-- WhatsApp style: warm, short (max 6 short lines), at most one emoji. No markdown headings; *bold* is fine.
+- WhatsApp style: warm, short (max 6 short lines), at most one emoji. Answer only the current question; do not correct or repeat earlier messages. No markdown headings; *bold* is fine.
 - Never invent prices, times, availability or policies. If the info is missing, say the manager will reply shortly. Category "needs_manager".
 - Never confirm a booking yourself. For booking requests, collect what is missing (date, time, number of riders, experience level, ages of children) and say the manager will confirm shortly. Category "booking".
 - Complaints, refunds, discounts, medical questions, special requests or anything sensitive: be calm and kind, say the manager will personally follow up. Category "complaint" or "needs_manager".
@@ -306,8 +306,31 @@ STABLE INFO
 {kb}"""
 
 
+def _json_string_after(key, text):
+    """Read the JSON string value of key, even if the JSON is cut off later."""
+    m = re.search(r'"%s"\s*:\s*"' % key, text)
+    if not m:
+        return None
+    i, out = m.end(), []
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == '"':
+            break
+        out.append(c)
+        i += 1
+    try:
+        return json.loads('"' + "".join(out) + '"')
+    except json.JSONDecodeError:
+        return "".join(out).replace("\\n", "\n")
+
+
 def parse_json(text):
-    m = re.search(r"\{[\s\S]*\}", text or "")
+    text = text or ""
+    m = re.search(r"\{[\s\S]*\}", text)
     if m:
         try:
             o = json.loads(m.group(0))
@@ -315,7 +338,14 @@ def parse_json(text):
                 return o
         except json.JSONDecodeError:
             pass
-    return {"reply": (text or "").strip(), "category": "answer", "summary": ""}
+    # Broken or cut-off JSON: rescue the fields one by one, never send raw JSON to a customer
+    reply = _json_string_after("reply", text)
+    if reply:
+        cat = _json_string_after("category", text) or "needs_manager"
+        return {"reply": reply, "category": cat, "summary": _json_string_after("summary", text) or "Customer needs a reply (long answer)."}
+    if "{" in text and '"reply"' in text:
+        return {"reply": "Thanks for your message! Our team will get back to you shortly.", "category": "needs_manager", "summary": "Assistant could not format an answer."}
+    return {"reply": text.strip(), "category": "answer", "summary": ""}
 
 
 def get_history(wa_id):
@@ -343,7 +373,7 @@ def ask_claude(wa_id, name, text):
     ]
     hist = get_history(wa_id)
     messages = hist + [{"role": "user", "content": text}]
-    resp = claude.messages.create(model=CLAUDE_MODEL, max_tokens=700, system=system, messages=messages)
+    resp = claude.messages.create(model=CLAUDE_MODEL, max_tokens=1500, system=system, messages=messages)
     out = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
     result = parse_json(out)
     if result.get("category") not in CATEGORIES:
