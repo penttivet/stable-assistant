@@ -54,6 +54,9 @@ RESEND_API_KEY = env("RESEND_API_KEY")
 EMAIL_FROM = env("EMAIL_FROM")
 
 ADMIN_PASSWORD = env("ADMIN_PASSWORD")
+ELEVENLABS_API_KEY = env("ELEVENLABS_API_KEY")       # voice messages (preferred)
+STT_MODEL = env("STT_MODEL", "scribe_v1")
+OPENAI_API_KEY = env("OPENAI_API_KEY")               # voice messages (fallback: Whisper)
 DRAFT_MODE_DEFAULT = env("DRAFT_MODE", "true").lower() == "true"
 PAUSE_HOURS = int(env("PAUSE_HOURS", "12"))
 TZ = ZoneInfo(env("TZ_NAME", "Asia/Dubai"))
@@ -297,6 +300,7 @@ RULES
 - Never invent prices, times, availability or policies. If the info is missing, say the manager will reply shortly. Category "needs_manager".
 - Follow the booking instructions in STABLE INFO. If a service can be booked online, give the info and the booking link and do not ask whether they want to book (category "answer"). For services the manager handles, collect the key details and say the manager will confirm shortly (category "booking"). Never confirm a booking yourself.
 - Complaints, refunds, discounts, medical questions, special requests or anything sensitive: be calm and kind, say the manager will personally follow up. Category "complaint" or "needs_manager".
+- Messages starting with [Voice message] were spoken and transcribed automatically; small transcription mistakes are possible. Reply in text as usual, in the language the customer spoke.
 - If the customer only says thanks/ok/bye, reply briefly. Category "answer".
 - Otherwise category "answer".
 - End with one clear next step when it helps (usually the booking link).
@@ -505,6 +509,77 @@ def manager_command(text):
 
 # ---------------------------------------------------------------- incoming messages
 
+def download_media(media_id):
+    """Download a WhatsApp media file (voice note) -> (bytes, mime) or (None, None)."""
+    try:
+        h = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+        meta = requests.get(f"https://graph.facebook.com/{GRAPH_VERSION}/{media_id}", headers=h, timeout=20)
+        if meta.status_code >= 300:
+            log.error("Media lookup failed %s: %s", meta.status_code, meta.text[:300])
+            return None, None
+        info = meta.json()
+        f = requests.get(info["url"], headers=h, timeout=60)
+        if f.status_code >= 300:
+            log.error("Media download failed %s", f.status_code)
+            return None, None
+        return f.content, info.get("mime_type", "audio/ogg")
+    except Exception as e:
+        log.error("Media download error: %s", e)
+        return None, None
+
+
+def transcribe(audio, mime):
+    """Speech to text. ElevenLabs Scribe first, OpenAI Whisper as fallback."""
+    name = "voice.ogg" if "ogg" in (mime or "") else "voice.m4a"
+    if ELEVENLABS_API_KEY:
+        try:
+            r = requests.post(
+                "https://api.elevenlabs.io/v1/speech-to-text",
+                headers={"xi-api-key": ELEVENLABS_API_KEY},
+                data={"model_id": STT_MODEL},
+                files={"file": (name, audio, mime or "audio/ogg")},
+                timeout=90,
+            )
+            if r.status_code < 300:
+                txt = (r.json().get("text") or "").strip()
+                if txt:
+                    return txt
+            log.error("ElevenLabs STT failed %s: %s", r.status_code, r.text[:300])
+        except Exception as e:
+            log.error("ElevenLabs STT error: %s", e)
+    if OPENAI_API_KEY:
+        try:
+            r = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                data={"model": "whisper-1"},
+                files={"file": (name, audio, mime or "audio/ogg")},
+                timeout=90,
+            )
+            if r.status_code < 300:
+                txt = (r.json().get("text") or "").strip()
+                if txt:
+                    return txt
+            log.error("Whisper STT failed %s: %s", r.status_code, r.text[:300])
+        except Exception as e:
+            log.error("Whisper STT error: %s", e)
+    return None
+
+
+def voice_to_text(msg):
+    t = msg.get("type")
+    media_id = (msg.get(t) or {}).get("id")
+    if not media_id or not (ELEVENLABS_API_KEY or OPENAI_API_KEY):
+        return None
+    audio, mime = download_media(media_id)
+    if not audio:
+        return None
+    txt = transcribe(audio, mime)
+    if txt:
+        log.info("Voice message transcribed (%d chars)", len(txt))
+    return txt
+
+
 def extract_text(msg):
     t = msg.get("type")
     if t == "text":
@@ -531,6 +606,11 @@ def handle_message(msg, name):
         return  # duplicate delivery from Meta
 
     text = extract_text(msg)
+    is_voice = False
+    if text is None and msg.get("type") in ("audio", "voice"):
+        spoken = voice_to_text(msg)
+        if spoken:
+            text, is_voice = spoken, True
 
     if MANAGER_WHATSAPP and wa_id == MANAGER_WHATSAPP:
         if text:
@@ -550,6 +630,9 @@ def handle_message(msg, name):
         add_log({"wa": wa_id, "name": name, "q": text, "reply": "(forwarded to manager)", "cat": "forwarded"})
         stat("handoff")
         return
+
+    if is_voice:
+        text = "[Voice message] " + text
 
     try:
         r = ask_claude(wa_id, name, text)
