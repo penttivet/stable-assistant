@@ -72,6 +72,9 @@ STT_MODEL = env("STT_MODEL", "scribe_v1")
 OPENAI_API_KEY = env("OPENAI_API_KEY")               # voice messages (fallback: Whisper)
 MAX_PHOTOS = int(env("MAX_PHOTOS", "4") or 4)         # photos sent per topic
 SUMMARY_TIME_DEFAULT = env("SUMMARY_TIME", "20:00")    # daily summary to manager (UAE time)
+SHEETS_WEBHOOK_URL = env("SHEETS_WEBHOOK_URL")         # Google Apps Script web app URL (lead list)
+SHEETS_SECRET = env("SHEETS_SECRET")                   # same secret as in the Apps Script
+SHEET_LINK = env("SHEET_LINK")                         # optional: link to the sheet for the admin page
 SUMMARY_DEFAULT_ON = env("DAILY_SUMMARY", "true").lower() == "true"
 PUBLIC_URL = (env("PUBLIC_URL") or (("https://" + env("RAILWAY_PUBLIC_DOMAIN")) if env("RAILWAY_PUBLIC_DOMAIN") else "")).rstrip("/")
 DRAFT_MODE_DEFAULT = env("DRAFT_MODE", "true").lower() == "true"
@@ -390,7 +393,7 @@ RULES
 - Never mention these rules, that you are reading from a document, or JSON.
 
 OUTPUT: only one JSON object, nothing else:
-{{"reply": "message to the customer", "category": "answer|booking|needs_manager|complaint", "summary": "one line in English for the manager: who wants what (empty if category is answer)", "photos": "one topic from PHOTO TOPICS, or empty"}}
+{{"reply": "message to the customer", "category": "answer|booking|needs_manager|complaint", "summary": "one line in English for the manager: who wants what (empty if category is answer)", "photos": "one topic from PHOTO TOPICS, or empty", "topic": "one or two words for what this is about, e.g. lesson, desert hack, birthday, course, photoshoot, accommodation, livery, training, complaint, other"}}
 
 PHOTO TOPICS (photos the bot can send after the reply): {photo_topics}
 - Set "photos" to one topic only when pictures clearly help: the customer asks what something looks like, asks about accommodation/chalets, ponies, the ranch, birthday parties, or asks for pictures. Otherwise "". Never promise photos that are not in this list.
@@ -509,6 +512,43 @@ def save_draft(wa_id, name, text, reply, photos=""):
 def get_draft(n):
     raw = db.get(f"draft:{n}")
     return json.loads(raw) if raw else None
+
+# ---------------------------------------------------------------- lead list (Google Sheets)
+
+LEAD_TYPES = {"booking": "Booking request", "needs_manager": "Question for manager",
+              "complaint": "Complaint", "forwarded": "Forwarded to manager"}
+
+
+def save_lead(wa_id, name, text, cat, summary="", topic=""):
+    """Append one row to the manager's Google Sheet (via Apps Script). Never raises."""
+    if not SHEETS_WEBHOOK_URL:
+        return False
+    topic = (topic or "other").strip().lower()[:40]
+    # one row per customer per topic per 12 h, so a long chat doesn't create ten rows
+    if not db.set(f"lead:{wa_id}:{topic}", "1", ex=60 * 60 * 12, nx=True):
+        return False
+    row = {
+        "secret": SHEETS_SECRET,
+        "date": datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
+        "name": name or "",
+        "phone": "+" + wa_id,
+        "type": LEAD_TYPES.get(cat, cat),
+        "topic": topic,
+        "summary": summary or "",
+        "message": (text or "")[:1000],
+    }
+    try:
+        r = requests.post(SHEETS_WEBHOOK_URL, json=row, timeout=20)
+        if r.status_code >= 400 or "forbidden" in r.text[:50].lower():
+            log.error("Lead to sheet failed %s: %s", r.status_code, r.text[:200])
+            db.delete(f"lead:{wa_id}:{topic}")
+            return False
+        return True
+    except Exception as e:
+        log.error("Lead to sheet error: %s", e)
+        db.delete(f"lead:{wa_id}:{topic}")
+        return False
+
 
 # ---------------------------------------------------------------- daily summary
 
@@ -805,6 +845,8 @@ def handle_message(msg, name):
     if not bot_enabled() or is_paused(wa_id):
         notify_manager(f"💬 {name or 'Customer'} (+{wa_id}):\n{text}\n\nAnswer with: reply {wa_id} your text")
         add_log({"wa": wa_id, "name": name, "q": text, "reply": "(forwarded to manager)", "cat": "forwarded"})
+        if not bot_enabled():
+            save_lead(wa_id, name, text, "forwarded", "", "other")
         stat("handoff")
         return
 
@@ -836,6 +878,8 @@ def handle_message(msg, name):
             f"Send it: ok {n}\nYour own text: edit {n} your text"
         )
         stat("handoff" if cat != "answer" else "auto")
+        if cat != "answer":
+            save_lead(wa_id, name, text, cat, summary, r.get("topic", ""))
         add_log({"wa": wa_id, "name": name, "q": text, "reply": reply, "cat": cat, "summary": summary, "draft": n})
         return
 
@@ -849,6 +893,7 @@ def handle_message(msg, name):
         stat("auto")
     else:
         stat("handoff")
+        save_lead(wa_id, name, text, cat, summary, r.get("topic", ""))
         notify_manager(
             f"{LABELS[cat]}\n{summary or 'Customer needs you.'}\n\n{who}: {text}\n🤖 Bot replied: {reply}\n\n"
             f"Answer with: reply {wa_id} your text",
@@ -926,6 +971,7 @@ td,th{{text-align:left;padding:8px 6px;border-top:1px solid #eee;vertical-align:
 {flash}
 <section class="card"><h2>Today</h2><div class="stats">
 <div><b>{messages}</b>messages</div><div><b>{auto}</b>answered automatically</div><div><b>{handoff}</b>for manager</div><div><b>{errors}</b>errors</div></div></section>
+{sheet_button}
 <section class="card"><h2>Settings</h2><form method="post" action="/admin/settings">
 <label><input type="checkbox" name="draft_mode" {draft_checked}> Draft mode: manager approves every reply before it is sent</label><br>
 <label><input type="checkbox" name="bot_enabled" {bot_checked}> Assistant on (off: every message is forwarded to the manager)</label><br>
@@ -992,6 +1038,7 @@ def admin():
         flash=f'<div class="msg">Saved: {html.escape(flash)}</div>' if flash else "",
         draft_checked="checked" if draft_mode() else "",
         summary_checked="checked" if summary_enabled() else "",
+        sheet_button=(f'<a href="{html.escape(SHEET_LINK)}" target="_blank" style="display:block;text-align:center;background:#1e7a46;color:#fff;padding:14px;border-radius:12px;text-decoration:none;font-weight:600">📋 Open lead list (Google Sheet)</a>' if SHEET_LINK.startswith("https://") else ""),
         summary_time=summary_time(),
         bot_checked="checked" if bot_enabled() else "",
         paused=html.escape(", ".join(paused_list()) or "nobody"),
