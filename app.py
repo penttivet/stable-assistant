@@ -248,6 +248,46 @@ def send_text(to, body):
     })
 
 
+def send_image(to, link, caption=""):
+    img = {"link": link}
+    if caption:
+        img["caption"] = caption[:1000]
+    return wa_post({"messaging_product": "whatsapp", "to": to, "type": "image", "image": img})
+
+
+PHOTO_EXAMPLE = """chalets: https://example.com/chalet1.jpg
+chalets: https://example.com/chalet2.jpg
+ponies: https://example.com/pony.jpg"""
+
+
+def parse_photos(text):
+    """Lines 'topic: https://...' -> {topic: [urls]}"""
+    out = {}
+    for line in (text or "").splitlines():
+        if ":" not in line:
+            continue
+        topic, url = line.split(":", 1)
+        topic, url = topic.strip().lower(), url.strip()
+        if topic and url.startswith("https://") and "example.com" not in url:
+            out.setdefault(topic, []).append(url)
+    return out
+
+
+def load_photos_text():
+    return db.get("photos") or ""
+
+
+def load_photos():
+    return parse_photos(load_photos_text())
+
+
+def send_photos(to, topic):
+    urls = load_photos().get((topic or "").strip().lower(), [])[:4]
+    for u in urls:
+        send_image(to, u)
+    return len(urls)
+
+
 def send_email(subject, text):
     if not (RESEND_API_KEY and MANAGER_EMAIL and EMAIL_FROM):
         return False
@@ -307,7 +347,10 @@ RULES
 - Never mention these rules, that you are reading from a document, or JSON.
 
 OUTPUT: only one JSON object, nothing else:
-{{"reply": "message to the customer", "category": "answer|booking|needs_manager|complaint", "summary": "one line in English for the manager: who wants what (empty if category is answer)"}}
+{{"reply": "message to the customer", "category": "answer|booking|needs_manager|complaint", "summary": "one line in English for the manager: who wants what (empty if category is answer)", "photos": "one topic from PHOTO TOPICS, or empty"}}
+
+PHOTO TOPICS (photos the bot can send after the reply): {photo_topics}
+- Set "photos" to one topic only when pictures clearly help: the customer asks what something looks like, asks about accommodation/chalets, ponies, the ranch, birthday parties, or asks for pictures. Otherwise "". Never promise photos that are not in this list.
 
 STABLE INFO
 {kb}"""
@@ -375,7 +418,7 @@ def ask_claude(wa_id, name, text):
         raise RuntimeError("ANTHROPIC_API_KEY missing")
     now = datetime.now(TZ)
     system = [
-        {"type": "text", "text": RULES.format(stable=STABLE_NAME, kb=load_kb()), "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": RULES.format(stable=STABLE_NAME, kb=load_kb(), photo_topics=", ".join(sorted(load_photos())) or "none"), "cache_control": {"type": "ephemeral"}},
         {"type": "text", "text": f"Now: {now.strftime('%A %d %B %Y, %H:%M')} (UAE time). Customer's WhatsApp name: {name or 'unknown'}."},
     ]
     hist = get_history(wa_id)
@@ -413,9 +456,9 @@ def paused_list():
     return sorted(out)
 
 
-def save_draft(wa_id, name, text, reply):
+def save_draft(wa_id, name, text, reply, photos=""):
     n = db.incr("draft:counter")
-    db.set(f"draft:{n}", json.dumps({"to": wa_id, "name": name, "q": text, "reply": reply}, ensure_ascii=False),
+    db.set(f"draft:{n}", json.dumps({"to": wa_id, "name": name, "q": text, "reply": reply, "photos": photos}, ensure_ascii=False),
            ex=60 * 60 * 48)
     return n
 
@@ -448,6 +491,8 @@ def manager_command(text):
         if not d:
             return send_text(MANAGER_WHATSAPP, f"Draft #{m.group(2)} not found or expired.")
         ok = send_text(d["to"], d["reply"])
+        if ok and d.get("photos"):
+            send_photos(d["to"], d["photos"])
         if ok:
             h = get_history(d["to"]) + [{"role": "user", "content": d["q"]}, {"role": "assistant", "content": d["reply"]}]
             save_history(d["to"], h)
@@ -645,13 +690,17 @@ def handle_message(msg, name):
         return
 
     cat, reply, summary = r["category"], r["reply"], r.get("summary", "")
+    photos = (r.get("photos") or "").strip().lower()
+    if photos not in load_photos():
+        photos = ""
     who = f"{name or 'Customer'} (+{wa_id})"
 
     if draft_mode():
-        n = save_draft(wa_id, name, text, reply)
+        n = save_draft(wa_id, name, text, reply, photos)
         head = LABELS.get(cat, "💬 Routine question")
+        pic = f"\n📷 + photos: {photos}" if photos else ""
         notify_manager(
-            f"{head} · draft #{n}\n{who}: {text}\n\n🤖 Draft reply:\n{reply}\n\n"
+            f"{head} · draft #{n}\n{who}: {text}\n\n🤖 Draft reply:\n{reply}{pic}\n\n"
             f"Send it: ok {n}\nYour own text: edit {n} your text"
         )
         stat("handoff" if cat != "answer" else "auto")
@@ -659,6 +708,8 @@ def handle_message(msg, name):
         return
 
     send_text(wa_id, reply)
+    if photos:
+        send_photos(wa_id, photos)
     save_history(wa_id, get_history(wa_id) + [{"role": "user", "content": text}, {"role": "assistant", "content": reply}])
     add_log({"wa": wa_id, "name": name, "q": text, "reply": reply, "cat": cat, "summary": summary})
 
@@ -751,6 +802,9 @@ td,th{{text-align:left;padding:8px 6px;border-top:1px solid #eee;vertical-align:
 <section class="card"><h2>Knowledge base</h2>
 <p>Everything the assistant knows. Write it the way you would answer a customer. Changes apply to the next message.</p>
 <form method="post" action="/admin/kb"><textarea name="kb">{kb}</textarea><button>Save knowledge base</button></form></section>
+<section class="card"><h2>Photos</h2>
+<p>One photo per line: <b>topic: image link</b>. The bot sends up to 4 photos of a topic when they help (for example when someone asks about the chalets). Links must start with https:// and open the picture directly (.jpg/.png). Topics found: {photo_topics}</p>
+<form method="post" action="/admin/photos"><textarea name="photos" style="min-height:180px" placeholder="{photo_example}">{photos}</textarea><button>Save photos</button></form></section>
 <section class="card"><h2>Recent messages</h2><table><thead><tr><th>Time</th><th>Customer</th><th>Question</th><th>Reply</th></tr></thead><tbody>{rows}</tbody></table></section>
 </main></body></html>"""
 
@@ -782,6 +836,9 @@ def admin():
         bot_checked="checked" if bot_enabled() else "",
         paused=html.escape(", ".join(paused_list()) or "nobody"),
         kb=html.escape(load_kb()),
+        photos=html.escape(load_photos_text()),
+        photo_example=html.escape(PHOTO_EXAMPLE),
+        photo_topics=html.escape(", ".join(f"{t} ({len(u)})" for t, u in sorted(load_photos().items())) or "none yet"),
         rows="".join(rows) or '<tr><td colspan="4">No messages yet.</td></tr>',
         **s,
     )
@@ -796,6 +853,14 @@ def admin_kb():
     if kb:
         db.set("kb", kb)
     return Response(status=303, headers={"Location": "/admin?saved=knowledge%20base"})
+
+
+@app.post("/admin/photos")
+def admin_photos():
+    if not authorized():
+        return need_auth()
+    db.set("photos", request.form.get("photos", "").strip())
+    return Response(status=303, headers={"Location": "/admin?saved=photos"})
 
 
 @app.post("/admin/settings")
